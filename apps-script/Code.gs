@@ -62,7 +62,7 @@ const CONFIG = {
    * Server version — shown on the scanner's settings panel.
    */
   VERSION:
-    '3.7.0',
+    '3.8.0',
 
 
   /*
@@ -338,6 +338,11 @@ function doGet(e) {
     /******************************************************
      * WHO AM I (is this phone key still valid?)
      ******************************************************/
+
+    /* STAFF TIME IN / OUT (Dec 4): staff ID barcode → FRAMEWORK › STAFF TIME LOG */
+    if (action === 'stafftime') {
+      return responseForRequest(staffTimeResponse(params), callback);
+    }
 
     if (
       action === 'whoami'
@@ -4600,4 +4605,50 @@ function noteListFor(spreadsheetUrl, sheetName) {
   list = list.map(function(x) { return x.trim(); }).filter(function(x, i, a) { return x && a.indexOf(x) === i; }).slice(0, 200);
   try { cache.put(key, JSON.stringify(list), 600); } catch (e) {}
   return list;
+}
+
+
+/************************************************************
+ * STAFF TIME IN / OUT (Dec 4, 2026)
+ * The phone scans a staff ID barcode (KS-0001) with ⏱ TIME IN / OUT.
+ * Signed-in phones only. The time is the SERVER time (the phone clock is not trusted).
+ * Saved in FRAMEWORK › STAFF TIME LOG (owners-only file); IN / OUT alternate per person per work day
+ * (work day = 4 hours earlier, so a 1 AM time out belongs to the day before); a repeat within 2 minutes is ignored.
+ * An ID scanned on someone else's phone is saved with a flag for the owner.
+ ************************************************************/
+const KA_TIME = { FW_ID: '1Ky4PtWbT8p__lOfLRtUKgUjo1UHoQVStLjV4DGA_77g', LOG: 'STAFF TIME LOG', PROF: 'STAFF PROFILES', HEAD: 4, GAP_MS: 2 * 60000, SHIFT_H: 4 };
+
+function staffTimeResponse(params) {
+  const staff = resolveSession(params.sessionKey, params.deviceId);
+  const id = String(params.staffId || '').trim().toUpperCase();
+  if (!/^KS-\d{4}$/.test(id)) throw new Error('That is not a staff ID (like KS-0001).');
+  const lock = LockService.getUserLock();   // not the script lock: scan saves keep that one busy
+  if (!lock.tryLock(15000)) throw new Error('Busy, scan your ID again.');
+  try {
+    const ss = SpreadsheetApp.openById(KA_TIME.FW_ID), tz = ss.getSpreadsheetTimeZone();
+    const prof = ss.getSheetByName(KA_TIME.PROF), log = ss.getSheetByName(KA_TIME.LOG);
+    if (!prof || !log) throw new Error('STAFF TIME is not set up yet (FRAMEWORK).');
+    const pl = prof.getLastRow(), pv = pl > KA_TIME.HEAD ? prof.getRange(KA_TIME.HEAD + 1, 1, pl - KA_TIME.HEAD, 5).getValues() : [];
+    const p = pv.find(function(r) { return String(r[0]).trim().toUpperCase() === id; });
+    if (!p) throw new Error(id + ' is not in STAFF PROFILES. Ask the owner.');
+    if (String(p[3]).trim().toUpperCase() === 'INACTIVE') throw new Error(id + ' is set INACTIVE. Ask the owner.');
+    const name = String(p[2] || p[1]).trim(), now = new Date();
+    const work = Utilities.formatDate(new Date(now.getTime() - KA_TIME.SHIFT_H * 3600e3), tz, 'yyyy-MM-dd');
+    const ll = log.getLastRow(), n = Math.min(500, Math.max(0, ll - KA_TIME.HEAD));
+    const lv = n ? log.getRange(ll - n + 1, 1, n, 10).getValues() : [];
+    const mine = lv.filter(function(r) { return String(r[3]).toUpperCase() === id && String(r[1]) === work; });
+    const last = mine[mine.length - 1];
+    if (last && now.getTime() - Number(last[9]) < KA_TIME.GAP_MS) {
+      return { success: true, repeat: true, kind: String(last[5]), name: name, staffId: id,
+        time: Utilities.formatDate(new Date(Number(last[9])), tz, 'h:mm a'), note: 'already saved a moment ago' };
+    }
+    const kind = !last || String(last[5]) === 'OUT' ? 'IN' : 'OUT';
+    const gm = String(p[4] || '').trim().toLowerCase(), flag = gm && gm !== String(staff.gmail || '').toLowerCase() ? '⚠ scanned on ' + staff.name + "'s phone" : '';
+    const lastId = ll > KA_TIME.HEAD ? String(log.getRange(ll, 1).getValue()) : 'TL-000000';
+    const tid = 'TL-' + String((Number(lastId.replace(/\D/g, '')) || 0) + 1).padStart(6, '0');
+    const row = [tid, work, Utilities.formatDate(now, tz, 'yyyy-MM-dd HH:mm:ss'), id, name, kind, staff.name + ' · ' + staff.gmail,
+      String(params.deviceId || '').slice(0, 40), flag, String(now.getTime())];
+    log.getRange(ll + 1, 1, 1, row.length).setNumberFormat('@').setValues([row]);
+    return { success: true, kind: kind, name: name, staffId: id, timeId: tid, time: Utilities.formatDate(now, tz, 'h:mm a'), note: flag };
+  } finally { lock.releaseLock(); }
 }

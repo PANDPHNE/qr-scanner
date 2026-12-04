@@ -894,6 +894,23 @@ body {
 }
 
 /* =========================================================
+   STAFF TIME IN / OUT (Dec 4)
+   ========================================================= */
+.time-row { max-width: 696px; margin: 0 auto 8px; }
+#timeButton {
+  display: block; width: 100%; min-height: 46px; border: 1px solid #3a3d44; border-radius: 14px;
+  background: #15171b; color: #e5e7eb; font-size: 16px; font-weight: 800; letter-spacing: .5px; cursor: pointer;
+}
+body.time-mode #timeButton { background: #facc15; color: #111; border-color: #facc15; }
+.time-card { border-radius: 18px; padding: 16px 18px; margin: 10px 0; text-align: center; background: #15171b; border: 1px solid #2a2d33; }
+.time-card .tc-word { font-size: 28px; font-weight: 900; letter-spacing: .5px; }
+.time-card .tc-name { margin-top: 6px; font-size: 16px; color: #d1d5db; }
+.time-card.in { background: #052e1f; border-color: #10b981; } .time-card.in .tc-word { color: #34d399; }
+.time-card.out { background: #2b2205; border-color: #facc15; } .time-card.out .tc-word { color: #facc15; }
+.time-card.err { background: #2b0a0a; border-color: #ef4444; } .time-card.err .tc-word { color: #f87171; }
+.time-card.scan .tc-word { color: #93c5fd; }
+
+/* =========================================================
    LANDSCAPE / SMALL
    ========================================================= */
 
@@ -1238,6 +1255,12 @@ li.failed .r-dot { background: var(--bad); }  li.failed .r-word { color: var(--b
   <!-- WHO IS SCANNING -->
   <button type="button" id="staffChip" class="staff-chip" onclick="openSettingsPanel()" hidden></button>
 
+  <!-- STAFF TIME IN / OUT result -->
+  <section id="timeCard" class="time-card" aria-live="polite" hidden>
+    <div id="tcWord" class="tc-word"></div>
+    <div id="tcName" class="tc-name"></div>
+  </section>
+
   <!-- CAMERA (tap it to scan next) -->
   <section id="cameraCard" class="camera-card" onclick="onCameraTap()">
 
@@ -1337,6 +1360,7 @@ li.failed .r-dot { background: var(--bad); }  li.failed .r-word { color: var(--b
 
 <!-- BIG SCAN BUTTON -->
 <div class="scan-bar">
+  <div class="time-row"><button type="button" id="timeButton" onclick="onTimeButton()">⏱ TIME IN / OUT</button></div>
   <button type="button" id="scanButton" class="off" onclick="onScanButton()">
     START CAMERA
   </button>
@@ -1353,7 +1377,7 @@ li.failed .r-dot { background: var(--bad); }  li.failed .r-word { color: var(--b
  * version.json, and in the scanner-sync.js ?v= link below.
  * Phones running an older copy then show "TAP TO UPDATE".
  */
-const SCANNER_VERSION = "2026.11.05-1";
+const SCANNER_VERSION = "2026.12.04-1";
 
 
 /* ==========================================================
@@ -1770,6 +1794,12 @@ function onScanSuccess(decodedText, decodedResult) {
     return;
   }
 
+  /* ⏱ TIME IN / OUT mode: only staff IDs count. */
+  if (timeMode) {
+    handleTimeRead(value);
+    return;
+  }
+
   /* Not KA + 3/4/5 digits → ignore, keep looking. */
   if (!ITEM_CODE_PATTERN.test(value)) {
 
@@ -1833,6 +1863,169 @@ function confirmItem(value, decodedResult) {
   }
 
   handleInventoryItem(value, decodedResult);
+
+}
+
+
+/* ==========================================================
+   STAFF TIME IN / OUT (Dec 4)
+   ==========================================================
+ * Tap ⏱ TIME IN / OUT → scan your staff ID card (KS-0001).
+ * The server decides IN or OUT and uses its own clock.
+ * Never queued offline: it must say SAVED, or scan again.
+ */
+const STAFF_ID_PATTERN = /^KS-\d{4}$/;
+let timeMode = false;
+let timeBusy = false;
+let timeTimer = 0;
+let timeCardTimer = 0;
+
+function onTimeButton() {
+
+  if (authState !== "open") {
+    return;
+  }
+
+  unlockAudio();
+
+  if (timeMode) {
+    exitTimeMode("Time scan cancelled.");
+    return;
+  }
+
+  timeMode = true;
+  timeBusy = false;
+  document.body.classList.add("time-mode");
+  $("timeButton").textContent = "✕ CANCEL TIME SCAN";
+  showTimeCard("scan", "SCAN YOUR STAFF ID", "Hold your ID card barcode in the frame");
+  resetVerification();
+
+  if (!scannerRunning) {
+    startCamera();
+  }
+
+  else if (scannerPaused) {
+    scanAnother();
+  }
+
+  setCameraStatus("⏱ TIME IN / OUT: scan your staff ID card", "scanning");
+
+  clearTimeout(timeTimer);
+  timeTimer = setTimeout(function() {
+    if (timeMode && !timeBusy) {
+      exitTimeMode("Time scan closed (no ID seen).");
+      hideTimeCard();
+    }
+  }, 45000);
+
+}
+
+function exitTimeMode(message) {
+
+  timeMode = false;
+  timeBusy = false;
+  document.body.classList.remove("time-mode");
+  $("timeButton").textContent = "⏱ TIME IN / OUT";
+  clearTimeout(timeTimer);
+
+  if (message) {
+    setCameraStatus(message, "");
+  }
+
+}
+
+function showTimeCard(kind, word, name) {
+
+  clearTimeout(timeCardTimer);
+  const card = $("timeCard");
+  card.className = "time-card " + kind;
+  $("tcWord").textContent = word;
+  $("tcName").textContent = name || "";
+  card.hidden = false;
+
+}
+
+function hideTimeCard() {
+  $("timeCard").hidden = true;
+}
+
+function handleTimeRead(value) {
+
+  if (timeBusy || resultLocked) {
+    return;
+  }
+
+  if (!STAFF_ID_PATTERN.test(value)) {
+    setCameraStatus("Not a staff ID: " + value.substring(0, 20), "scanning");
+    return;
+  }
+
+  if (value === lastReadValue) {
+    confirmationCount++;
+  }
+
+  else {
+    lastReadValue = value;
+    confirmationCount = 1;
+  }
+
+  if (confirmationCount < REQUIRED_SCANS) {
+    return;
+  }
+
+  timeBusy = true;
+  resultLocked = true;
+
+  if (html5QrCode && scannerRunning) {
+    try { html5QrCode.pause(false); } catch (error) { /* ignore */ }
+    scannerPaused = true;
+  }
+
+  if (navigator.vibrate) {
+    navigator.vibrate(60);
+  }
+
+  setScanVisual("detected");
+  setUiState("ready");
+  showTimeCard("scan", "SAVING…", value);
+  sendTimePunch(value);
+
+}
+
+function sendTimePunch(staffId) {
+
+  const session = typeof getScannerSession === "function" ? getScannerSession() : null;
+
+  if (!session) {
+    playErrorSound();
+    showTimeCard("err", "NOT SAVED", "This phone is not signed in.");
+    exitTimeMode("");
+    return;
+  }
+
+  const params = new URLSearchParams();
+  params.set("action", "stafftime");
+  params.set("staffId", staffId);
+  params.set("sessionKey", session.sessionKey);
+  params.set("deviceId", getScannerDeviceId());
+
+  scannerSyncJsonp(params)
+    .then(function(result) {
+      playSuccessSound();
+      showTimeCard(result.kind === "IN" ? "in" : "out",
+        (result.kind === "IN" ? "✓ TIME IN · " : "✓ TIME OUT · ") + result.time,
+        result.name + " · " + result.staffId + (result.note ? " · " + result.note : ""));
+      setCameraStatus("Saved. Tap Scan next for items.", "ok");
+    })
+    .catch(function(error) {
+      playErrorSound();
+      showTimeCard("err", "NOT SAVED", (error && error.message ? error.message : "No connection.") + " Scan again.");
+      setCameraStatus("Time not saved. Tap ⏱ TIME IN / OUT and scan again.", "error");
+    })
+    .finally(function() {
+      exitTimeMode("");
+      timeCardTimer = setTimeout(hideTimeCard, 12000);
+    });
 
 }
 
@@ -3930,7 +4123,7 @@ function goBackToSetup() {
 
 </script>
 
-<script src="scanner-sync.js?v=2026.11.05-1"></script>
+<script src="scanner-sync.js?v=2026.12.04-1"></script>
 
 <script>
   loadScannerNavigationDestination();
